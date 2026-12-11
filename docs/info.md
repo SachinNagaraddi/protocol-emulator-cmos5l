@@ -1,20 +1,5 @@
-<!---
-
-This file is used to generate your project datasheet. Please fill in the information below and delete any unused
-sections.
-
-You can also include images in this folder and reference them in the markdown. Each image must be less than
-512 kb in size, and the combined size of all images must be less than 1 MB.
--->
-
 ## How it works
-
-Explain how your project works
+One unmodified Phase 3.10 engine, 16 instruction words, 32-bit datapath, optional JTAG enabled. A temporary byte-addressed pin adapter exposes the full programming interface and results. No production SPI, FIFO storage, SRAM or CPU is included.
 
 ## How to test
-
-Explain how to use your project
-
-## External hardware
-
-List external hardware used in your project (e.g. PMOD, LED display, etc), if any
+With project enabled and reset released, clock rising edges latch an address (uio[4] high), write ui_in data (uio[5] high), or issue selected control bits (uio[6] high). The strobes are externally synchronous to clk. Outputs uo_out show the read byte indexed by ui_in[4:0]. GPIO uses uio[3:0]. The cocotb smoke test demonstrates CSR and IMEM accesses. Not a production host interface.
