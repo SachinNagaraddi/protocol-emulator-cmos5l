@@ -436,33 +436,96 @@ module sequencer_phase3_10 #(
     wire fixed_frame = frame_control[3];
     wire lifecycle_ready;
     assign desc_ready = lifecycle_ready && !fixed_frame;
-    frame_lifecycle_v4 u_frame (
-        .clk(clk), .rst_n(local_rst_n), .enabled(seq_en && !config_fault && !fault_request),
-        .running(run_armed && descriptor_mode), .tick(tick && seq_en),
-        .at_stream(stream_instr), .tx(dec_out_is_rpt), .crc_on(reg_mode[0]),
-        .append_en(stream_append_en), .autopull(autopull_en), .autopush(autopush_en),
-        .crc_width(crc_width), .gap_ticks(frame_gap), .rx_gate(frame_control[1]), .rx_start(rx_start),
-        .desc_valid(fixed_frame ? (!dec_out_is_rpt || !tx_fifo_empty) : desc_valid), .desc_ready(lifecycle_ready),
-        .desc_length(fixed_frame ? cfg_length : desc_length),
-        .desc_crc_start(fixed_frame ? cfg_crc_start : desc_crc_start), .desc_crc_end(fixed_frame ? cfg_crc_end : desc_crc_end),
-        .desc_stuff_end(fixed_frame ? cfg_stuff_end : desc_stuff_end), .desc_encode_end(fixed_frame ? cfg_encode_end : desc_encode_end),
-        .desc_append_start(fixed_frame ? cfg_append_start : desc_append_start),
-        .length(frame_length), .crc_start(frame_crc_start), .crc_end(frame_crc_end),
-        .stuff_end(frame_stuff_end), .encode_end(frame_encode_end), .append_start(frame_append_start),
-        .active(frame_active), .accept(frame_accept), .rx_start_ready(rx_start_ready), .wait_rx(frame_wait_rx),
-        .tx_unloaded(frame_tx_unloaded), .load_word(frame_tx_prime || frame_tx_reload), .load_bits(frame_load_bits),
-        .symbol_attempt(running_tick_ready && !base_stall && (phy_tx_req || phy_rx_req)),
-        .logical_commit(instr_execute_en && stream_active), .last_bit(frame_last),
-        .stream_index(stream_index),
-        .tx_starve(running_tick_ready && stream_tx && serial_osr_shift && osr_empty),
-        .rx_overflow(running_tick_ready && stream_rx && autopush_stall),
-        .crc_value(crc_reg), .crc_match(crc_match_ok), .phy_error(phy_error),
-        .abort_now(frame_abort), .fault(frame_fault), .result_valid(frame_result_valid),
-        .result_pending(result_pending), .result_ready(frame_result_ready),
-        .result_status(frame_result_status), .result_bits(frame_result_bits), .result_crc(frame_result_crc),
-        .frame_crc_window(cached_crc_window), .frame_stuff_window(cached_stuff_window),
-        .frame_encode_window(cached_encode_window), .frame_append(cached_append), .frame_last(cached_last)
+    // Instantiate Phase 4 Three-Stage Lifecycle Controller
+    wire osr_init_pulse, isr_init_pulse, crc_init_pulse, phy_init_pulse;
+
+    frame_lifecycle_v5 u_lifecycle (
+        .clk                  (clk),
+        .rst_n                (rst_n),
+        .enabled              (enabled),
+        .running              (running),
+        .tick                 (tick),
+        .at_stream            (at_stream),
+        .tx                   (stream_is_tx),
+        .fixed_frame          (frame_control[3]),
+        .crc_on               (mode_reg[0]),
+        .append_en            (phy_config[14]),
+        .autopull             (autopull_en),
+        .autopush             (autopush_en),
+        .crc_width            (phy_config[5:0]),
+        .gap_ticks            (gap_ticks),
+        .rx_gate              (frame_control[1]),
+        .rx_start             (rx_start_trigger),
+
+        // Fixed CSR inputs (from frame_config_v3)
+        .cfg_length           (cfg_length),
+        .cfg_crc_start        (cfg_crc_start),
+        .cfg_crc_end          (cfg_crc_end),
+        .cfg_stuff_end        (cfg_stuff_end),
+        .cfg_encode_end       (cfg_encode_end),
+        .cfg_append_start     (cfg_append_start),
+
+        // Dynamic descriptor inputs
+        .ext_desc_valid       (desc_valid),
+        .ext_desc_ready       (desc_ready),
+        .ext_desc_length      (desc_length),
+        .ext_desc_crc_start   (desc_crc_start),
+        .ext_desc_crc_end     (desc_crc_end),
+        .ext_desc_stuff_end   (desc_stuff_end),
+        .ext_desc_encode_end  (desc_encode_end),
+        .ext_desc_append_start(desc_append_start),
+
+        // Active frame outputs
+        .length               (active_length),
+        .crc_start            (active_crc_start),
+        .crc_end              (active_crc_end),
+        .stuff_end            (active_stuff_end),
+        .encode_end           (active_encode_end),
+        .append_start         (active_append_start),
+        .active               (frame_active),
+        .accept               (frame_accept),
+        .rx_start_ready       (rx_start_ready),
+        .wait_rx              (wait_rx),
+
+        // Localized datapath initialization strobes
+        .osr_init_pulse       (osr_init_pulse),
+        .isr_init_pulse       (isr_init_pulse),
+        .crc_init_pulse       (crc_init_pulse),
+        .phy_init_pulse       (phy_init_pulse),
+
+        // Stream execution & status
+        .tx_unloaded          (tx_unloaded),
+        .load_word            (autopull_load_word),
+        .load_bits            (autopull_load_bits),
+        .symbol_attempt       (phy_symbol_attempt),
+        .logical_commit       (logical_commit),
+        .last_bit             (frame_last),
+        .stream_index         (stream_index),
+        .tx_starve            (tx_starve),
+        .rx_overflow          (rx_overflow),
+        .crc_value            (crc_value),
+        .crc_match            (crc_match_ok),
+        .phy_error            (phy_error_flag),
+        .abort_now            (abort_now),
+        .fault                (lifecycle_fault),
+        .result_valid         (result_valid),
+        .result_pending       (result_pending),
+        .result_ready         (result_ready),
+        .result_status        (result_status),
+        .result_bits          (result_bits),
+        .result_crc           (result_crc),
+        .frame_crc_window     (frame_crc_window),
+        .frame_stuff_window   (frame_stuff_window),
+        .frame_encode_window  (frame_encode_window),
+        .frame_append         (frame_append),
+        .frame_last           (frame_last)
     );
+
+    // Connect localized pulses to datapath modules instead of raw frame_accept:
+    //   osr_v4:     .clear_en (osr_clear_instr || osr_init_pulse)
+    //   isr_v4:     .clear_en (isr_clear_instr || isr_init_pulse)
+    //   crc_engine: .seed_en  (crc_seed_instr  || crc_init_pulse)
+    //   phy_accel:  .reset_history (phy_reset_instr || phy_init_pulse)
 
     assign instr_stall = base_stall || !phy_commit;
 
