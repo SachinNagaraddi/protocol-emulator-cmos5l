@@ -6,7 +6,7 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = clk_divider.v crc_engine.v decoder_v4.v frame_config_v3.v frame_lifecycle_v4.v frame_stream_v4.v gpio_pad_mux_v4.v instr_mem_v4.v isa_extension_v4.v isr_v4.v osr_field_v4.v osr_v4.v pc_control_v3.v phy_accel.v scratch_xy.v sequencer_phase3_10.v tt_um_phase310_trial.v
+PROJECT_SOURCES = clk_divider.v crc_engine.v decoder_v4.v frame_config_v3.v frame_lifecycle_v5.v frame_stream_v4.v gpio_pad_mux_v4.v instr_mem_v4.v isa_extension_v4.v isr_v4.v osr_field_v4.v osr_v4.v pc_control_v3.v phy_accel.v scratch_xy.v sequencer_phase3_10.v tt_um_phase310_trial.v
 
 ifneq ($(GATES),yes)
 

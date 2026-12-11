@@ -1,16 +1,3 @@
-// =============================================================================
-// frame_lifecycle_v5.v -- Phase 4 Three-Stage Frame Lifecycle Controller
-//
-// Architecture: Prepare -> Launch -> Execute
-//   1. PREPARE: Selects fixed CSRs vs. dynamic descriptor, normalizes 0xFFFF
-//      sentinel bounds, validates constraints, and latches a registered
-//      frame context while idle (breaks the fixed_frame critical path).
-//   2. LAUNCH:  Activates the prepared context on stream entry and issues
-//      localized, registered 1-cycle initialization strobes to OSR, ISR,
-//      CRC, and PHY before the first wire symbol.
-//   3. EXECUTE: Retires logical bits deterministically with zero added
-//      intra-frame latency and tracks terminal status/gap timing.
-// =============================================================================
 `timescale 1ns/1ps
 
 module frame_lifecycle_v5 (
@@ -20,10 +7,10 @@ module frame_lifecycle_v5 (
     input  wire        running,
     input  wire        tick,
 
-    // Sequencer & mode state
     input  wire        at_stream,
     input  wire        tx,
-    input  wire        fixed_frame,       // frame_control[3]: 1=CSR profile, 0=dynamic desc
+    input  wire        fixed_frame,
+    input  wire        fixed_valid,
     input  wire        crc_on,
     input  wire        append_en,
     input  wire        autopull,
@@ -33,7 +20,6 @@ module frame_lifecycle_v5 (
     input  wire        rx_gate,
     input  wire        rx_start,
 
-    // Fixed CSR profile inputs (from frame_config_v3 regs 0..5)
     input  wire [15:0] cfg_length,
     input  wire [15:0] cfg_crc_start,
     input  wire [15:0] cfg_crc_end,
@@ -41,7 +27,6 @@ module frame_lifecycle_v5 (
     input  wire [15:0] cfg_encode_end,
     input  wire [15:0] cfg_append_start,
 
-    // Dynamic descriptor handshake (external queue / host)
     input  wire        ext_desc_valid,
     output wire        ext_desc_ready,
     input  wire [15:0] ext_desc_length,
@@ -51,7 +36,6 @@ module frame_lifecycle_v5 (
     input  wire [15:0] ext_desc_encode_end,
     input  wire [15:0] ext_desc_append_start,
 
-    // Active frame context outputs (to frame_stream_v4)
     output reg  [15:0] length,
     output reg  [15:0] crc_start,
     output reg  [15:0] crc_end,
@@ -63,13 +47,11 @@ module frame_lifecycle_v5 (
     output wire        rx_start_ready,
     output wire        wait_rx,
 
-    // Localized, registered datapath launch controls (breaks fanout to OSR/ISR/CRC/PHY)
     output reg         osr_init_pulse,
     output reg         isr_init_pulse,
     output reg         crc_init_pulse,
     output reg         phy_init_pulse,
 
-    // Payload budget & stream progress
     output reg  [15:0] tx_unloaded,
     input  wire        load_word,
     input  wire [5:0]  load_bits,
@@ -83,18 +65,15 @@ module frame_lifecycle_v5 (
     input  wire        crc_match,
     input  wire        phy_error,
 
-    // Abort & completion result handshake
     output wire        abort_now,
     output reg         fault,
     output reg         result_valid,
     output wire        result_pending,
     input  wire        result_ready,
-    output reg  [5:0]  result_status,     // [0] bad desc [1] TX underrun [2] RX overflow
-                                          // [3] disabled [4] CRC mismatch [5] PHY error
+    output reg  [5:0]  result_status,
     output reg  [15:0] result_bits,
     output reg  [31:0] result_crc,
 
-    // Registered fast window flags for Execute stage
     output reg         frame_crc_window,
     output reg         frame_stuff_window,
     output reg         frame_encode_window,
@@ -102,13 +81,9 @@ module frame_lifecycle_v5 (
     output reg         frame_last
 );
 
-    // =========================================================================
-    // STAGE 1: PREPARE (Select, Normalize, Validate -> Registered Frame Context)
-    // =========================================================================
     wire [5:0] width = (crc_width == 6'd0 || crc_width > 6'd32) ? 6'd32 : crc_width;
 
-    // Select raw source between fixed CSRs and dynamic descriptor
-    wire        raw_avail        = fixed_frame ? (enabled && running) : ext_desc_valid;
+    wire        raw_avail        = fixed_frame ? fixed_valid      : ext_desc_valid;
     wire [15:0] raw_length       = fixed_frame ? cfg_length       : ext_desc_length;
     wire [15:0] raw_crc_start    = fixed_frame ? cfg_crc_start    : ext_desc_crc_start;
     wire [15:0] raw_crc_end      = fixed_frame ? cfg_crc_end      : ext_desc_crc_end;
@@ -116,7 +91,6 @@ module frame_lifecycle_v5 (
     wire [15:0] raw_encode_end   = fixed_frame ? cfg_encode_end   : ext_desc_encode_end;
     wire [15:0] raw_append_start = fixed_frame ? cfg_append_start : ext_desc_append_start;
 
-    // Normalize 16'hFFFF sentinel values
     wire [15:0] norm_crc_end      = (raw_crc_end == 16'hffff)      ? raw_length   : raw_crc_end;
     wire [15:0] norm_stuff_end    = (raw_stuff_end == 16'hffff)    ? raw_length   : raw_stuff_end;
     wire [15:0] norm_encode_end   = (raw_encode_end == 16'hffff)   ? raw_length   : raw_encode_end;
@@ -136,9 +110,9 @@ module frame_lifecycle_v5 (
                                           (norm_crc_end > norm_append_start) ||
                                           (raw_append_end > {1'b0, raw_length})));
 
-    // Registered Frame Context (absorbs all validation & normalization delay)
     reg        prep_valid;
     reg        prep_invalid;
+    reg        prep_tx;
     reg        prep_append_tx;
     reg [15:0] prep_length;
     reg [15:0] prep_crc_start;
@@ -157,25 +131,19 @@ module frame_lifecycle_v5 (
     reg        pending_result;
     reg [15:0] gap_left;
 
-    // Can stage a new descriptor whenever idle and no prepared context is waiting
     wire can_prepare = enabled && running && !active && !prep_valid &&
                        !pending_result && !result_valid && !fault;
 
     assign ext_desc_ready = !fixed_frame && can_prepare;
     wire   take_prepare   = raw_avail && can_prepare;
 
-    // =========================================================================
-    // STAGE 2: LAUNCH (Purely Registered -> Fast Launch & Localized Strobes)
-    // =========================================================================
+    wire dir_ok       = !fixed_frame || (prep_tx == tx);
     wire launch_ready = enabled && running && at_stream && !active &&
-                        prep_valid && !pending_result && !result_valid &&
-                        !fault && (gap_left == 16'd0);
+                        prep_valid && dir_ok && !pending_result &&
+                        !result_valid && !fault && (gap_left == 16'd0);
 
     assign accept = launch_ready && !prep_invalid;
 
-    // =========================================================================
-    // STAGE 3: EXECUTE (Deterministic Active Frame Control)
-    // =========================================================================
     reg        wire_started;
     reg        rx_released;
     reg        frame_tx;
@@ -194,9 +162,9 @@ module frame_lifecycle_v5 (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            // Stage 1 reset
             prep_valid           <= 1'b0;
             prep_invalid         <= 1'b0;
+            prep_tx              <= 1'b0;
             prep_append_tx       <= 1'b0;
             prep_length          <= 16'd0;
             prep_crc_start       <= 16'd0;
@@ -212,13 +180,11 @@ module frame_lifecycle_v5 (
             prep_init_append     <= 1'b0;
             prep_init_last       <= 1'b0;
 
-            // Stage 2 localized pulses reset
             osr_init_pulse       <= 1'b0;
             isr_init_pulse       <= 1'b0;
             crc_init_pulse       <= 1'b0;
             phy_init_pulse       <= 1'b0;
 
-            // Stage 3 active state reset
             length               <= 16'd0;
             crc_start            <= 16'd0;
             crc_end              <= 16'd0;
@@ -246,7 +212,6 @@ module frame_lifecycle_v5 (
             append_enabled       <= 1'b0;
             append_last_low      <= 5'd0;
         end else begin
-            // Default 1-cycle initialization strobes low
             osr_init_pulse <= 1'b0;
             isr_init_pulse <= 1'b0;
             crc_init_pulse <= 1'b0;
@@ -258,16 +223,16 @@ module frame_lifecycle_v5 (
             if (result_valid && result_ready)
                 result_valid <= 1'b0;
 
-            // Clear stale prepared context if engine is disabled while idle
-            if (!enabled && !active)
+            if ((!enabled || !running) && !active)
                 prep_valid <= 1'b0;
 
-            // -----------------------------------------------------------------
-            // STAGE 1: Latch & validate prepared frame context
-            // -----------------------------------------------------------------
+            if (prep_valid && fixed_frame && (prep_tx != tx))
+                prep_valid <= 1'b0;
+
             if (take_prepare) begin
                 prep_valid           <= 1'b1;
                 prep_invalid         <= raw_invalid;
+                prep_tx              <= tx;
                 prep_append_tx       <= raw_append_tx;
                 prep_length          <= raw_length;
                 prep_crc_start       <= raw_crc_start;
@@ -284,9 +249,6 @@ module frame_lifecycle_v5 (
                 prep_init_last       <= (raw_length == 16'd1);
             end
 
-            // -----------------------------------------------------------------
-            // STAGE 2: Launch prepared frame (fast path from registered context)
-            // -----------------------------------------------------------------
             if (launch_ready) begin
                 prep_valid    <= 1'b0;
                 wire_started  <= 1'b0;
@@ -306,7 +268,7 @@ module frame_lifecycle_v5 (
                     stuff_end           <= prep_stuff_end;
                     encode_end          <= prep_encode_end;
                     append_start        <= prep_append_start;
-                    frame_tx            <= tx;
+                    frame_tx            <= prep_tx;
                     frame_crc           <= crc_on;
                     tx_unloaded         <= prep_tx_unloaded;
                     frame_crc_window    <= prep_init_crc_win;
@@ -317,7 +279,6 @@ module frame_lifecycle_v5 (
                     frame_append        <= prep_init_append;
                     frame_last          <= prep_init_last;
 
-                    // Localized initialization strobes for OSR, ISR, CRC, PHY
                     osr_init_pulse      <= 1'b1;
                     isr_init_pulse      <= 1'b1;
                     crc_init_pulse      <= 1'b1;
@@ -325,9 +286,6 @@ module frame_lifecycle_v5 (
                 end
             end
 
-            // -----------------------------------------------------------------
-            // STAGE 3: Execute active stream & capture terminal result
-            // -----------------------------------------------------------------
             if (pending_result) begin
                 pending_result   <= 1'b0;
                 result_valid     <= 1'b1;

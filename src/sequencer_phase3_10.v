@@ -434,98 +434,38 @@ module sequencer_phase3_10 #(
     // launches on available FIFO data; RX arms for its hardware start event.
     // Variable-length protocols instead dequeue one descriptor per frame.
     wire fixed_frame = frame_control[3];
-    wire lifecycle_ready;
-    assign desc_ready = lifecycle_ready && !fixed_frame;
-    // Instantiate Phase 4 Three-Stage Lifecycle Controller
     wire osr_init_pulse, isr_init_pulse, crc_init_pulse, phy_init_pulse;
-
-    frame_lifecycle_v5 u_lifecycle (
-        .clk                  (clk),
-        .rst_n                (rst_n),
-        .enabled              (enabled),
-        .running              (running),
-        .tick                 (tick),
-        .at_stream            (at_stream),
-        .tx                   (stream_is_tx),
-        .fixed_frame          (frame_control[3]),
-        .crc_on               (mode_reg[0]),
-        .append_en            (phy_config[14]),
-        .autopull             (autopull_en),
-        .autopush             (autopush_en),
-        .crc_width            (phy_config[5:0]),
-        .gap_ticks            (gap_ticks),
-        .rx_gate              (frame_control[1]),
-        .rx_start             (rx_start_trigger),
-
-        // Fixed CSR inputs (from frame_config_v3)
-        .cfg_length           (cfg_length),
-        .cfg_crc_start        (cfg_crc_start),
-        .cfg_crc_end          (cfg_crc_end),
-        .cfg_stuff_end        (cfg_stuff_end),
-        .cfg_encode_end       (cfg_encode_end),
-        .cfg_append_start     (cfg_append_start),
-
-        // Dynamic descriptor inputs
-        .ext_desc_valid       (desc_valid),
-        .ext_desc_ready       (desc_ready),
-        .ext_desc_length      (desc_length),
-        .ext_desc_crc_start   (desc_crc_start),
-        .ext_desc_crc_end     (desc_crc_end),
-        .ext_desc_stuff_end   (desc_stuff_end),
-        .ext_desc_encode_end  (desc_encode_end),
+    frame_lifecycle_v5 u_frame (
+        .clk(clk), .rst_n(local_rst_n), .enabled(seq_en && !config_fault && !fault_request),
+        .running(run_armed && descriptor_mode), .tick(tick && seq_en),
+        .at_stream(stream_instr), .tx(dec_out_is_rpt), .fixed_frame(fixed_frame),
+        .fixed_valid(!dec_out_is_rpt || !tx_fifo_empty), .crc_on(reg_mode[0]),
+        .append_en(stream_append_en), .autopull(autopull_en), .autopush(autopush_en),
+        .crc_width(crc_width), .gap_ticks(frame_gap), .rx_gate(frame_control[1]), .rx_start(rx_start),
+        .cfg_length(cfg_length), .cfg_crc_start(cfg_crc_start), .cfg_crc_end(cfg_crc_end),
+        .cfg_stuff_end(cfg_stuff_end), .cfg_encode_end(cfg_encode_end), .cfg_append_start(cfg_append_start),
+        .ext_desc_valid(desc_valid), .ext_desc_ready(desc_ready),
+        .ext_desc_length(desc_length), .ext_desc_crc_start(desc_crc_start), .ext_desc_crc_end(desc_crc_end),
+        .ext_desc_stuff_end(desc_stuff_end), .ext_desc_encode_end(desc_encode_end),
         .ext_desc_append_start(desc_append_start),
-
-        // Active frame outputs
-        .length               (active_length),
-        .crc_start            (active_crc_start),
-        .crc_end              (active_crc_end),
-        .stuff_end            (active_stuff_end),
-        .encode_end           (active_encode_end),
-        .append_start         (active_append_start),
-        .active               (frame_active),
-        .accept               (frame_accept),
-        .rx_start_ready       (rx_start_ready),
-        .wait_rx              (wait_rx),
-
-        // Localized datapath initialization strobes
-        .osr_init_pulse       (osr_init_pulse),
-        .isr_init_pulse       (isr_init_pulse),
-        .crc_init_pulse       (crc_init_pulse),
-        .phy_init_pulse       (phy_init_pulse),
-
-        // Stream execution & status
-        .tx_unloaded          (tx_unloaded),
-        .load_word            (autopull_load_word),
-        .load_bits            (autopull_load_bits),
-        .symbol_attempt       (phy_symbol_attempt),
-        .logical_commit       (logical_commit),
-        .last_bit             (frame_last),
-        .stream_index         (stream_index),
-        .tx_starve            (tx_starve),
-        .rx_overflow          (rx_overflow),
-        .crc_value            (crc_value),
-        .crc_match            (crc_match_ok),
-        .phy_error            (phy_error_flag),
-        .abort_now            (abort_now),
-        .fault                (lifecycle_fault),
-        .result_valid         (result_valid),
-        .result_pending       (result_pending),
-        .result_ready         (result_ready),
-        .result_status        (result_status),
-        .result_bits          (result_bits),
-        .result_crc           (result_crc),
-        .frame_crc_window     (frame_crc_window),
-        .frame_stuff_window   (frame_stuff_window),
-        .frame_encode_window  (frame_encode_window),
-        .frame_append         (frame_append),
-        .frame_last           (frame_last)
+        .length(frame_length), .crc_start(frame_crc_start), .crc_end(frame_crc_end),
+        .stuff_end(frame_stuff_end), .encode_end(frame_encode_end), .append_start(frame_append_start),
+        .active(frame_active), .accept(frame_accept), .rx_start_ready(rx_start_ready), .wait_rx(frame_wait_rx),
+        .osr_init_pulse(osr_init_pulse), .isr_init_pulse(isr_init_pulse),
+        .crc_init_pulse(crc_init_pulse), .phy_init_pulse(phy_init_pulse),
+        .tx_unloaded(frame_tx_unloaded), .load_word(frame_tx_prime || frame_tx_reload), .load_bits(frame_load_bits),
+        .symbol_attempt(running_tick_ready && !base_stall && (phy_tx_req || phy_rx_req)),
+        .logical_commit(instr_execute_en && stream_active), .last_bit(frame_last),
+        .stream_index(stream_index),
+        .tx_starve(running_tick_ready && stream_tx && serial_osr_shift && osr_empty),
+        .rx_overflow(running_tick_ready && stream_rx && autopush_stall),
+        .crc_value(crc_reg), .crc_match(crc_match_ok), .phy_error(phy_error),
+        .abort_now(frame_abort), .fault(frame_fault), .result_valid(frame_result_valid),
+        .result_pending(result_pending), .result_ready(frame_result_ready),
+        .result_status(frame_result_status), .result_bits(frame_result_bits), .result_crc(frame_result_crc),
+        .frame_crc_window(cached_crc_window), .frame_stuff_window(cached_stuff_window),
+        .frame_encode_window(cached_encode_window), .frame_append(cached_append), .frame_last(cached_last)
     );
-
-    // Connect localized pulses to datapath modules instead of raw frame_accept:
-    //   osr_v4:     .clear_en (osr_clear_instr || osr_init_pulse)
-    //   isr_v4:     .clear_en (isr_clear_instr || isr_init_pulse)
-    //   crc_engine: .seed_en  (crc_seed_instr  || crc_init_pulse)
-    //   phy_accel:  .reset_history (phy_reset_instr || phy_init_pulse)
 
     assign instr_stall = base_stall || !phy_commit;
 
@@ -539,9 +479,9 @@ module sequencer_phase3_10 #(
         .stuff_limit(stuff_limit), .stuff_ones_only(stuff_ones_only),
         .encoding(stream_encode_window ? reg_mode[3:2] : 2'b00), .nrzi_on_one(nrzi_on_one),
         .manchester_invert(manchester_invert),
-        .reset_stuff(frame_accept || (instr_execute_en && dec_set_to_mode && (dec_set_imm[1] != reg_mode[1]))),
-        .reset_encoding(frame_accept || (instr_execute_en && dec_set_to_mode && (dec_set_imm[3:2] != reg_mode[3:2]))),
-        .error_clear((phy_error_clear && (!descriptor_mode || !frame_active)) || frame_accept), .commit_ready(phy_commit),
+        .reset_stuff(phy_init_pulse || (instr_execute_en && dec_set_to_mode && (dec_set_imm[1] != reg_mode[1]))),
+        .reset_encoding(phy_init_pulse || (instr_execute_en && dec_set_to_mode && (dec_set_imm[3:2] != reg_mode[3:2]))),
+        .error_clear((phy_error_clear && (!descriptor_mode || !frame_active)) || phy_init_pulse), .commit_ready(phy_commit),
         .tx_write(phy_tx_write), .tx_level(phy_tx_level),
         .rx_bit(phy_rx_bit), .error_sticky(phy_error)
     );
@@ -551,7 +491,7 @@ module sequencer_phase3_10 #(
     crc_engine u_crc (
         .clk(clk), .rst_n(local_rst_n), .polynomial(crc_poly),
         .width(crc_width), .reflected(crc_reflected), .residue(crc_residue),
-        .seed_en(frame_accept || (instr_execute_en && dec_mov_to_crc)), .seed(frame_accept ? frame_seed : mov_result),
+        .seed_en(crc_init_pulse || (instr_execute_en && dec_mov_to_crc)), .seed(crc_init_pulse ? frame_seed : mov_result),
         .step_en(instr_execute_en && reg_mode[0] && (phy_tx_req || phy_rx_req) && stream_crc_window && !stream_append),
         .bit_in(phy_tx_req ? phy_tx_bit : phy_rx_bit),
         .value(crc_reg), .match_ok(crc_match_ok)
@@ -722,14 +662,14 @@ module sequencer_phase3_10 #(
     wire [31:0] fifo_word_in = {tx_fifo_data_hi, tx_fifo_data};
 
     wire osr_load_from_pull = dec_pull_en && (!dec_fifo_if_thresh || osr_empty);
-    wire osr_load_any       = frame_accept || (instr_execute_en && (osr_load_from_pull || dec_mov_to_osr || dec_osr_consume_cnt))
+    wire osr_load_any       = osr_init_pulse || (instr_execute_en && (osr_load_from_pull || dec_mov_to_osr || dec_osr_consume_cnt))
                               || autopull_prime || autopull_reload;
 
     wire [31:0] osr_mux_data = dec_mov_to_osr      ? mov_result :
                                dec_osr_consume_cnt ? osr_rem_data :
                                (tx_fifo_empty      ? reg_x : fifo_word_in);
 
-    wire [5:0]  osr_mux_width = frame_accept ? 6'd0 :
+    wire [5:0]  osr_mux_width = osr_init_pulse ? 6'd0 :
                                 (frame_tx_prime || frame_tx_reload) ? frame_load_bits :
                                 dec_mov_to_osr      ? eff_auto_thresh :
                                 dec_osr_consume_cnt ? osr_rem_width :
@@ -784,7 +724,7 @@ module sequencer_phase3_10 #(
         .clk              (clk),
         .rst_n            (local_rst_n),
 
-        .clear_en         (explicit_push_clear || frame_accept),
+        .clear_en         (explicit_push_clear || isr_init_pulse),
         .autopush_clear   (autopush_fire & instr_execute_en),
         .load_en          (dec_mov_to_isr & instr_execute_en),
         .load_data        (mov_result),
